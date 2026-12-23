@@ -6,7 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { QUESTION_COUNT_CHOICES, QUESTION_SECONDS_CHOICES } from './config.js';
 import type { Config } from './config.js';
 import type { DrawnQuestion } from './questions.js';
-import type { ErrorCode, Phase, StateMessage } from '../shared/protocol.js';
+import { gameAwards, gameResults, groupStats, roundView } from './stats.js';
+import type { ClosedQuestion, GameResult } from './stats.js';
+import { mergeResults } from './store.js';
+import type { Award, ErrorCode, Phase, StateMessage, StatsView } from '../shared/protocol.js';
 
 const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I or O
 const CODE_LENGTH = 4;
@@ -52,6 +55,17 @@ export interface Room {
   answers: Map<string, Answer>;
   /** playerId -> points from the last closed question. */
   gained: Map<string, number>;
+  /** Every closed question of the current or last game (group-stats D1). */
+  log: ClosedQuestion[];
+  awards: Award[];
+  /** The group's results: what the store had when the room opened, plus the games since. */
+  history: GameResult[];
+  /** Results not stored yet; net.ts saves them. */
+  unsaved: GameResult[];
+  /** Built from `history` when it changes; null while the group has no results. */
+  stats: Omit<StatsView, 'saved'> | null;
+  /** False once reading or saving results failed, or if the store forgets on restart. */
+  statsSaved: boolean;
 }
 
 /** Draws `count` questions for a new game, avoiding ids from the previous one. */
@@ -82,6 +96,8 @@ export interface Failure {
 export interface Entered {
   room: Room;
   player: Player;
+  /** The room was opened by this call. */
+  opened?: true;
 }
 
 export function isFailure(result: object): result is Failure {
@@ -138,7 +154,7 @@ function addPlayer(room: Room, nickname: string, now: number): Player {
 // The code in canonical form if it can be joined: exactly 4 letters A–Z, else null. This is wider
 // than CODE_LETTERS on purpose: generated codes avoid I and O (easy to misread as 1 and 0), but a
 // code someone chose for a link, like CORE, must work (reopen-rooms-from-links D2).
-function normalizeCode(code: string): string | null {
+export function normalizeCode(code: string): string | null {
   const upper = String(code).trim().toUpperCase();
   return new RegExp(`^[A-Z]{${CODE_LENGTH}}$`).test(upper) ? upper : null;
 }
@@ -171,11 +187,17 @@ function openRoom(lobby: Lobby, code: string | null, nickname: string, now: numb
     deadline: null,
     answers: new Map(),
     gained: new Map(),
+    log: [],
+    awards: [],
+    history: [],
+    unsaved: [],
+    stats: null,
+    statsSaved: true,
   };
   const player = addPlayer(room, name, now);
   room.hostId = player.id;
   lobby.rooms.set(room.code, room);
-  return { room, player };
+  return { room, player, opened: true };
 }
 
 export function findRoom(lobby: Lobby, code: string): Room | null {
@@ -257,6 +279,13 @@ function isAway(lobby: Lobby, player: Player, now: number): boolean {
   return player.disconnectedAt !== null && now - player.disconnectedAt >= lobby.config.PLAYER_AWAY_MS;
 }
 
+/** Whether a visitor can join as `nickname`: nobody has it, or its player is away. */
+export function isNicknameFree(lobby: Lobby, room: Room, nickname: string, now: number): boolean {
+  const lower = nickname.toLowerCase();
+  const namesake = [...room.players.values()].find((p) => p.nickname.toLowerCase() === lower);
+  return !namesake || isAway(lobby, namesake, now);
+}
+
 // In the lobby, away players leave the room. The host stays: once someone else is connected, the
 // role moves on after HOST_GRACE_MS, and the former host is then removed like anyone else (D2).
 function removeAwayPlayers(lobby: Lobby, room: Room, now: number): void {
@@ -309,6 +338,8 @@ export function startGame(
   const count = questionCount === undefined ? lobby.config.QUESTIONS_PER_GAME : questionCount;
   room.questions = lobby.draw(room.previousIds, count);
   room.previousIds = new Set(room.questions.map((q) => q.id));
+  room.log = [];
+  room.awards = [];
   openQuestion(lobby, room, 0, now);
   return {};
 }
@@ -357,7 +388,7 @@ export function pointsFor(elapsedMs: number, questionMs: number): number {
 }
 
 function closeQuestion(lobby: Lobby, room: Room, now: number): void {
-  const { correct } = currentQuestion(room);
+  const { correct, category } = currentQuestion(room);
   const openedAt = room.questionOpenedAt ?? now;
   room.gained = new Map();
   for (const [playerId, { option, at }] of room.answers) {
@@ -369,6 +400,12 @@ function closeQuestion(lobby: Lobby, room: Room, now: number): void {
     player.correctMs += elapsed;
     room.gained.set(playerId, points);
   }
+  room.log.push({
+    category,
+    correct,
+    answers: new Map([...room.answers].map(([id, { option, at }]) => [id, { option, ms: at - openedAt }])),
+    order: standings(room).map((p) => p.id),
+  });
   room.phase = 'reveal';
   room.deadline = now + lobby.config.REVEAL_MS;
   room.version++;
@@ -385,6 +422,18 @@ function endReveal(lobby: Lobby, room: Room, now: number): void {
   room.deadline = null;
   room.answers = new Map();
   room.gained = new Map();
+  room.awards = gameAwards(room.log, room.questionMs);
+  const results = gameResults(room.log, room.players, randomUUID(), now);
+  room.unsaved.push(...results);
+  addHistory(room, results);
+  room.version++;
+}
+
+/** Adds results to the group's history and brings its stats up to date. */
+export function addHistory(room: Room, results: readonly GameResult[]): void {
+  if (results.length === 0) return;
+  room.history = mergeResults(room.history, results);
+  room.stats = groupStats(room.history);
   room.version++;
 }
 
@@ -471,6 +520,7 @@ export function snapshot(lobby: Lobby, room: Room, playerId: string, now: number
             correct: question.correct,
             choices: Object.fromEntries([...room.answers].map(([id, a]) => [id, a.option])),
             gained: Object.fromEntries([...room.players.keys()].map((id) => [id, room.gained.get(id) ?? 0])),
+            round: roundView(room.log),
           }
         : null,
     players: standings(room).map((p) => ({
@@ -486,5 +536,8 @@ export function snapshot(lobby: Lobby, room: Room, playerId: string, now: number
       isHost: me.id === room.hostId,
       choice: inQuestion ? (room.answers.get(me.id)?.option ?? null) : null,
     },
+    ...(room.phase === 'question' && { questionMs: room.questionMs }),
+    ...(room.phase === 'final' && room.awards.length > 0 && { awards: room.awards }),
+    ...(!inQuestion && room.stats && { stats: { saved: room.statsSaved, ...room.stats } }),
   };
 }

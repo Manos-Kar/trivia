@@ -61,13 +61,20 @@ export interface PlayAgainMessage {
   type: 'playAgain';
 }
 
+/** Asks who has played in this group before, to offer their names. Allowed before joining. */
+export interface LookupMessage {
+  type: 'lookup';
+  code: string;
+}
+
 export type ClientMessage =
   | CreateMessage
   | JoinMessage
   | RejoinMessage
   | StartMessage
   | AnswerMessage
-  | PlayAgainMessage;
+  | PlayAgainMessage
+  | LookupMessage;
 
 // ---------- server → client ----------
 
@@ -83,6 +90,59 @@ export interface RevealView {
   choices: Record<string, OptionIndex>;
   /** Every player; 0 for a wrong or missing answer. */
   gained: Record<string, number>;
+  round?: RoundView;
+}
+
+/** Extra facts about the question that just closed (group-stats D2). */
+export interface RoundView {
+  /** The fastest correct player; null if nobody was right or only one player answered. */
+  fastest: string | null;
+  /** Correct answers in a row, up to and including this question, for every player. */
+  streaks: Record<string, number>;
+  /** Places gained (positive) or lost (negative) with this question; empty after the first one. */
+  moves: Record<string, number>;
+}
+
+export type AwardKind =
+  | 'lightning' // value: average ms of correct answers
+  | 'onFire' // value: correct answers in a row
+  | 'buzzer' // value: ms left
+  | 'loneGenius' // value: questions only they got right
+  | 'comeback' // value: places climbed
+  | 'deepThinker' // value: average ms of correct answers
+  | 'boldGuesser' // value: ms until the wrong answer
+  | 'greatMinds' // value: identical answers
+  | 'goodSport'; // value: 0
+
+export interface Award {
+  kind: AwardKind;
+  /** Several players share an award on a tie; `greatMinds` always goes to two. */
+  playerIds: string[];
+  value: number;
+}
+
+/** One player's all-time numbers in a group (group-stats D4). */
+export interface PlayerStats {
+  nickname: string;
+  games: number;
+  wins: number;
+  /** Percentage of their answers that were correct, 0–100. */
+  accuracy: number;
+  /** Points per question in their best game, so that long and short games compare. */
+  bestAverage: number;
+  bestStreak: number;
+  /** The category with the most correct answers. */
+  favourite: string | null;
+  /** The player with the closest scores, after at least 3 games together. */
+  rival: { nickname: string; ahead: number; behind: number } | null;
+}
+
+export interface StatsView {
+  /** False if these numbers may be lost when the room closes. */
+  saved: boolean;
+  games: number;
+  /** Most wins first. */
+  players: PlayerStats[];
 }
 
 export interface PlayerView {
@@ -117,11 +177,17 @@ export interface StateMessage {
   deadline: number | null;
   /** Present in `question` and `reveal`. */
   question: QuestionView | null;
+  /** Length of the current question in ms. Present only in `question`. */
+  questionMs?: number;
   /** Present only in `reveal`. */
   reveal: RevealView | null;
   /** In standings order. */
   players: PlayerView[];
   you: YouView;
+  /** Present only in `final`, if there are any. */
+  awards?: Award[];
+  /** The group's all-time stats. Present only in `lobby` and `final`, once the group has any. */
+  stats?: StatsView;
 }
 
 export interface JoinedMessage {
@@ -141,4 +207,18 @@ export interface ReplacedMessage {
   type: 'replaced';
 }
 
-export type ServerMessage = JoinedMessage | StateMessage | ErrorMessage | ReplacedMessage;
+export interface GroupMember {
+  nickname: string;
+  games: number;
+  /** In the room right now, so this name can't be picked. */
+  inRoom: boolean;
+}
+
+/** The answer to `lookup`. `players` is empty for a new group, or if the stats can't be read. */
+export interface GroupMessage {
+  type: 'group';
+  code: string;
+  players: GroupMember[];
+}
+
+export type ServerMessage = JoinedMessage | StateMessage | ErrorMessage | ReplacedMessage | GroupMessage;

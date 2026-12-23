@@ -8,6 +8,10 @@ import type { RawData, WebSocket } from 'ws';
 import * as game from './game.js';
 import type { Config } from './config.js';
 import type { Draw, GameError, Lobby, Room } from './game.js';
+import { groupMembers } from './stats.js';
+import type { GameResult } from './stats.js';
+import { memoryStore } from './store.js';
+import type { StatsStore } from './store.js';
 import type { ClientMessage, ServerMessage } from '../shared/protocol.js';
 
 const CLOSE_REPLACED = 4001;
@@ -23,6 +27,7 @@ const MESSAGE_FIELDS: Record<ClientMessage['type'], Record<string, FieldKind>> =
   start: {},
   answer: { questionIndex: 'integer', option: 'integer' },
   playAgain: {},
+  lookup: { code: 'string' },
 };
 
 const FIELD_CHECKS: Record<FieldKind, (value: unknown) => boolean> = {
@@ -76,6 +81,7 @@ interface Connection {
   ws: WebSocket;
   room: Room | null;
   playerId: string | null;
+  lookups: number;
 }
 
 export type Logger = Pick<Console, 'info' | 'warn' | 'error'>;
@@ -84,6 +90,8 @@ export interface GameServerOptions {
   config: Config;
   /** Questions for a new game. */
   draw: Draw;
+  /** Where finished games are kept; memory by default. */
+  store?: StatsStore;
   now?: () => number;
   log?: Logger;
 }
@@ -94,11 +102,15 @@ export interface GameServer {
   close: () => Promise<void>;
 }
 
-export function createGameServer({ config, draw, now = Date.now, log = console }: GameServerOptions): GameServer {
+export function createGameServer({
+  config, draw, store = memoryStore(), now = Date.now, log = console,
+}: GameServerOptions): GameServer {
   const lobby = game.createLobby({ config, draw });
   const connections = new Map<string, Connection>(); // "CODE:playerId" -> connection
   const timers = new Map<string, NodeJS.Timeout>(); // room code -> timer
   const alive = new WeakSet<WebSocket>(); // answered the last heartbeat
+  const historyLoaded = new WeakSet<Room>(); // rooms whose earlier results have been read
+  const saving = new Map<Room, Promise<void>>();
   let closing = false;
 
   const keyOf = (room: Room, playerId: string): string => `${room.code}:${playerId}`;
@@ -128,7 +140,7 @@ export function createGameServer({ config, draw, now = Date.now, log = console }
   // ---------- connections ----------
 
   wss.on('connection', (ws: WebSocket) => {
-    const conn: Connection = { ws, room: null, playerId: null };
+    const conn: Connection = { ws, room: null, playerId: null, lookups: 0 };
     alive.add(ws);
     ws.on('pong', () => alive.add(ws));
     ws.on('message', (data, isBinary) => {
@@ -153,6 +165,7 @@ export function createGameServer({ config, draw, now = Date.now, log = console }
     const { msg } = parsed;
     const t = now();
 
+    if (msg.type === 'lookup') return void lookup(conn, msg.code, t);
     if (msg.type === 'create' || msg.type === 'join' || msg.type === 'rejoin') return enter(conn, msg, t);
 
     const { room, playerId } = conn;
@@ -187,6 +200,7 @@ export function createGameServer({ config, draw, now = Date.now, log = console }
 
     const { room, player } = result;
     if (msg.type === 'create') log.info(`Room ${room.code} created (${lobby.rooms.size} rooms)`);
+    if (result.opened) void loadHistory(room);
     const key = keyOf(room, player.id);
     const previous = connections.get(key);
     if (previous) {
@@ -216,10 +230,86 @@ export function createGameServer({ config, draw, now = Date.now, log = console }
     afterChange(room, before);
   }
 
+  // ---------- stats (group-stats D5–D7): the game never waits for the store ----------
+
+  /** Answers who has played in this group before. Problems give an empty list: names can still be typed. */
+  async function lookup(conn: Connection, input: string, t: number): Promise<void> {
+    const code = game.normalizeCode(input);
+    if (!code) return sendError(conn, { code: 'bad_message', message: 'Room codes are 4 letters.' });
+    let history: GameResult[] = [];
+    const room = lobby.rooms.get(code);
+    if (room && historyLoaded.has(room)) {
+      history = room.history;
+    } else if (++conn.lookups <= config.MAX_LOOKUPS) {
+      try {
+        history = await store.load(code);
+      } catch (err) {
+        log.warn(`Cannot read the stats of ${code}: ${(err as Error).message}`);
+      }
+    }
+    const current = lobby.rooms.get(code); // it may have opened or closed meanwhile
+    const inRoom = (nickname: string) => current !== undefined && !game.isNicknameFree(lobby, current, nickname, t);
+    send(conn.ws, { type: 'group', code, players: groupMembers(history, inRoom) });
+  }
+
+  /** Reads the group's earlier results into a room. */
+  async function loadHistory(room: Room): Promise<void> {
+    let results: GameResult[] = [];
+    let problem = false;
+    try {
+      results = await store.load(room.code);
+      historyLoaded.add(room);
+    } catch (err) {
+      problem = true;
+      log.warn(`Cannot read the stats of ${room.code}: ${(err as Error).message}`);
+    }
+    if (closing || lobby.rooms.get(room.code) !== room) return;
+    const before = room.version;
+    setSaved(room, store.durable && !problem);
+    game.addHistory(room, results);
+    afterChange(room, before);
+  }
+
+  /** Changes what players are told about the stats, if they have any on screen. */
+  function setSaved(room: Room, saved: boolean): void {
+    if (room.statsSaved === saved) return;
+    room.statsSaved = saved;
+    if (room.stats) room.version++;
+  }
+
+  /** Stores the results of a finished game. If that keeps failing, they go along with the next game's. */
+  function saveResults(room: Room): void {
+    if (room.unsaved.length === 0 || saving.has(room)) return;
+    const results = room.unsaved;
+    room.unsaved = [];
+    const attempt = async (retriesLeft: number): Promise<void> => {
+      try {
+        await store.save(room.code, results);
+      } catch (err) {
+        log.warn(`Cannot save the stats of ${room.code}: ${(err as Error).message}`);
+        if (retriesLeft === 0 || closing) throw err;
+        await new Promise((resolve) => setTimeout(resolve, config.SAVE_RETRY_MS));
+        return attempt(retriesLeft - 1);
+      }
+    };
+    const done = attempt(2).then(() => true, () => false).then((ok) => {
+      saving.delete(room);
+      if (!ok) room.unsaved.unshift(...results);
+      if (closing || lobby.rooms.get(room.code) !== room) return;
+      const before = room.version;
+      setSaved(room, store.durable && ok && historyLoaded.has(room));
+      if (room.version !== before) broadcast(room, now());
+      // Reading failed earlier, but the store works now.
+      if (ok && !historyLoaded.has(room)) void loadHistory(room);
+    });
+    saving.set(room, done);
+  }
+
   // ---------- state fan-out and timers ----------
 
   function afterChange(room: Room, versionBefore: number): void {
     if (room.version !== versionBefore) broadcast(room, now());
+    if (room.phase === 'final') saveResults(room);
     schedule(room);
   }
 
@@ -263,14 +353,15 @@ export function createGameServer({ config, draw, now = Date.now, log = console }
     }
   }, config.HEARTBEAT_MS);
 
-  function close(): Promise<void> {
+  async function close(): Promise<void> {
     closing = true;
     clearInterval(heartbeat);
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     for (const ws of wss.clients) ws.terminate();
     wss.close();
-    return new Promise((resolve) => http.close(() => resolve()));
+    await new Promise<void>((resolve) => http.close(() => resolve()));
+    await Promise.all(saving.values()); // don't lose a game that has just ended
   }
 
   return { http, lobby, close };

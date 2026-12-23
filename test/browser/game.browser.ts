@@ -17,6 +17,7 @@ import { makeConfig } from '../../server/config.js';
 import { loadQuestions, makeDraw } from '../../server/questions.js';
 import { createGameServer } from '../../server/net.js';
 import type { GameServer } from '../../server/net.js';
+import { memoryStore } from '../../server/store.js';
 import { quiet } from '../ws-client.js';
 
 // Compiled to dist/test/browser/ (D1).
@@ -73,10 +74,13 @@ async function assertGamePortFree(): Promise<void> {
   await new Promise<void>((resolve) => probe.close(() => resolve()));
 }
 
+// Outlives the server restart in this test, as the production database does.
+const store = { ...memoryStore(), durable: true };
+
 async function startGameServer(): Promise<GameServer> {
   // Questions per game and time per question come from the host's choices in the lobby.
   const config = makeConfig({ REVEAL_MS: 2500, PLAYER_AWAY_MS });
-  const server = createGameServer({ config, draw: makeDraw(loadQuestions(QUESTIONS_FILE)), log: quiet });
+  const server = createGameServer({ config, draw: makeDraw(loadQuestions(QUESTIONS_FILE)), store, log: quiet });
   await listen(server.http, GAME_PORT);
   return server;
 }
@@ -441,6 +445,13 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
     await bob.waitFor(shown('screen-final'), 'Bob sees final results', 8000);
     assert.equal(await alice.visible('again-btn'), true);
     assert.equal(await bob.visible('again-btn'), false);
+    for (const page of [alice, bob]) {
+      assert.equal(await page.visible('awards-box'), true, 'awards');
+      assert.match(await page.text('awards'), /Alice/);
+      assert.match(await page.text('awards'), /Bob/);
+      assert.match(await page.text('final-stats'), new RegExp(`All-time stats of ${code}: 1 game`));
+      assert.doesNotMatch(await page.text('final-stats'), /may be lost/);
+    }
   });
 
   await step('an away player comes back from another device by nickname', async () => {
@@ -474,6 +485,7 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
     await alice.click('again-btn');
     await alice.waitFor(shown('screen-lobby'), 'Alice back in the lobby');
     await bob.waitFor(shown('screen-lobby'), 'Bob back in the lobby');
+    assert.match(await bob.text('lobby-stats'), /1 game/, 'stats in the lobby too');
   });
 
   await step('a second tab: the remembered nickname, and Join rejoins with the saved token; the first tab stops', async () => {
@@ -507,6 +519,28 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
     await bob.waitFor(shown('screen-lobby'), 'Bob reopens the room');
     assert.equal(await bob.text('lobby-code'), code);
     assert.equal(await bob.visible('start-btn'), true, 'Bob is host of the reopened room');
+  });
+
+  await step('next time: a new device picks a known name from the list', async () => {
+    const phone = await open('phone');
+    await phone.goto(`${site.url}/?room=${code}`);
+    await phone.waitFor(shown('picker'), 'the names of this group');
+    const names = await phone.evaluate<[string, boolean][]>(
+      `[...document.querySelectorAll('.pick')].map((b) => [b.querySelector('.name').innerText, b.disabled])`);
+    assert.deepEqual(names.sort(), [['Alice', false], ['Bob', true]], 'Bob is already in the room');
+    await phone.evaluate(`[...document.querySelectorAll('.pick')].find((b) => !b.disabled).click()`);
+    await phone.waitFor(shown('screen-lobby'), 'one tap joins');
+    assert.match(await phone.text('lobby-players'), /Alice/);
+    assert.match(await phone.text('lobby-stats'), /1 game/, 'the stats survived the restart');
+
+    // The plain address, without a room: the page offers the last room.
+    const later = await open('phone-later', phone.contextId);
+    await later.goto(`${site.url}/`);
+    await later.waitFor(shown('recent-btn'), 'the last room');
+    assert.equal(await later.text('recent-btn'), `Play in room ${code} again`);
+    await later.click('recent-btn');
+    await later.waitFor(shown('picker'), 'names after choosing the last room');
+    assert.equal(await later.text('enter-btn'), `Join room ${code}`);
   });
 
   await step('a link to an unused code opens that room; the next visitor joins it', async () => {

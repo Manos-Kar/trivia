@@ -3,11 +3,15 @@
 // Types come from shared/protocol.ts with `import type`, so the compiled file has no imports.
 
 import type {
+  Award,
+  AwardKind,
   ClientMessage,
   CreateMessage,
   ErrorMessage,
+  GroupMessage,
   JoinedMessage,
   JoinMessage,
+  PlayerStats,
   PlayerView,
   RejoinMessage,
   ServerMessage,
@@ -50,6 +54,10 @@ let clockOffset = 0; // server clock minus device clock, in ms
 // The answer sent for a question; option becomes null if the server rejects it.
 let sentAnswer: { questionIndex: number; option: number | null } | null = null;
 let currentScreen: Screen | null = null;
+// The names of a group, for the picker on the home form (group-stats D5).
+let group: GroupMessage | null = null;
+let lookedUp: string | null = null; // the code last asked about on this connection
+let lookupPending = false;
 
 /** The element with this id; the page is broken if it is missing. */
 function $<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -90,11 +98,15 @@ function onOpen(): void {
     request({ type: 'rejoin', code: roomCode, token });
   } else if (queued) {
     enterRoom(queued);
+  } else {
+    render(state); // on the home form, this asks for the group's names
   }
 }
 
 function onClose(event: CloseEvent): void {
   ws = null;
+  lookedUp = null; // ask again after reconnecting
+  lookupPending = false;
   // A create or join that got no answer is sent again after reconnecting, including a join that
   // was waiting on its rejoin-with-token first (D5).
   const lost = awaiting?.type === 'rejoin' ? rejoinFallback : awaiting;
@@ -157,6 +169,7 @@ function onMessage(event: MessageEvent<string>): void {
     case 'state': onState(msg); break;
     case 'error': onError(msg); break;
     case 'replaced': onReplaced(); break;
+    case 'group': onGroup(msg); break;
     default:
       showError(`The server sent a message this page does not understand: ${(msg as { type?: unknown }).type}`);
   }
@@ -165,6 +178,7 @@ function onMessage(event: MessageEvent<string>): void {
 function onJoined(msg: JoinedMessage): void {
   roomCode = msg.code;
   writeStored(tokenKey(msg.code), msg.token);
+  writeStored(ROOM_KEY, msg.code);
   // The server accepted this nickname, so offer it next time (returning-players D6). A rejoin
   // doesn't change the nickname, and a refused one never gets here.
   if (awaiting && awaiting.type !== 'rejoin') writeStored(NICKNAME_KEY, awaiting.nickname.trim());
@@ -186,7 +200,18 @@ function onState(msg: StateMessage): void {
   render(state);
 }
 
+function onGroup(msg: GroupMessage): void {
+  lookupPending = false;
+  group = msg;
+  if (!state) render(state);
+}
+
 function onError(msg: ErrorMessage): void {
+  if (lookupPending && awaiting === null && msg.code === 'bad_message') {
+    // An older server doesn't know `lookup`. Names can still be typed, so there's nothing to report.
+    lookupPending = false;
+    return;
+  }
   const failed = awaiting;
   const fallback = rejoinFallback;
   awaiting = null;
@@ -230,6 +255,10 @@ function onReplaced(): void {
 
 function onHomeSubmit(event: SubmitEvent): void {
   event.preventDefault();
+  enterFromForm();
+}
+
+function enterFromForm(): void {
   clearError();
   const nickname = $<HTMLInputElement>('nickname').value;
   const code = $<HTMLInputElement>('code').value.trim().toUpperCase();
@@ -241,6 +270,18 @@ function onHomeSubmit(event: SubmitEvent): void {
     queued = msg; // sent by onOpen
     render(state);
   }
+}
+
+// One tap on a name joins as that player.
+function pickName(nickname: string): void {
+  $<HTMLInputElement>('nickname').value = nickname;
+  enterFromForm();
+}
+
+function useRecentRoom(): void {
+  $<HTMLInputElement>('code').value = readStored(ROOM_KEY) ?? '';
+  renderHome();
+  $('nickname').focus();
 }
 
 function answer(option: number): void {
@@ -307,6 +348,32 @@ function renderHome(): void {
       : `Waiting for the game server. You will join room ${queued.code} as soon as it is up.`;
   }
   $('home-status').textContent = status;
+
+  const code = $<HTMLInputElement>('code').value.trim().toUpperCase();
+  const recent = readStored(ROOM_KEY);
+  $('recent-btn').hidden = !recent || code !== '';
+  $('recent-btn').textContent = `Play in room ${recent} again`;
+  renderPicker(code);
+}
+
+// The names of players who were in this group before; asks the server once per code (group-stats D5).
+function renderPicker(code: string): void {
+  if (/^[A-Z]{4}$/.test(code) && code !== lookedUp && isOpen() && awaiting === null) {
+    lookedUp = code;
+    lookupPending = true;
+    send({ type: 'lookup', code });
+  }
+  const players = group?.code === code ? group.players : [];
+  $('picker').hidden = players.length === 0;
+  $('picker-names').replaceChildren(...players.map((p) => {
+    const button = el('button', 'pick');
+    button.type = 'button';
+    button.disabled = p.inRoom || awaiting !== null;
+    button.append(avatar(p.nickname), el('span', 'name', p.nickname),
+      el('span', 'tag', p.inRoom ? 'already in' : plural(p.games, 'game')));
+    button.addEventListener('click', () => pickName(p.nickname));
+    return button;
+  }));
 }
 
 function renderLobby(s: StateMessage): void {
@@ -316,6 +383,7 @@ function renderLobby(s: StateMessage): void {
   $('game-settings').hidden = !s.you.isHost;
   $('start-btn').hidden = !s.you.isHost;
   $('lobby-wait').hidden = s.you.isHost;
+  renderStats($('lobby-stats'), s);
 }
 
 function renderQuestion(s: StateMessage): void {
@@ -358,9 +426,15 @@ function renderReveal(s: StateMessage): void {
     const item = el('li', 'option');
     item.classList.toggle('correct', i === correct);
     item.classList.toggle('chosen', i === mine);
-    item.append(el('span', 'letter', letter(i)), el('span', 'text', text));
-    if (i === correct) item.append(el('span', 'tag done', 'correct'));
-    if (i === mine) item.append(el('span', 'tag', 'your answer'));
+    const body = el('div', 'body'); // the tags move below the text when both don't fit
+    body.append(el('span', 'text', text));
+    if (i === correct || i === mine) {
+      const tags = el('span', 'tags');
+      if (i === correct) tags.append(el('span', 'tag done', 'correct'));
+      if (i === mine) tags.append(el('span', 'tag', 'your answer'));
+      body.append(tags);
+    }
+    item.append(el('span', 'letter', letter(i)), body);
     return item;
   }));
   if (mine === null) {
@@ -370,6 +444,15 @@ function renderReveal(s: StateMessage): void {
   } else {
     $('r-you').textContent = `Wrong answer. The correct answer was ${letter(correct)}.`;
   }
+  $('r-you').className = `result ${mine === null ? '' : mine === correct ? 'good' : 'bad'}`;
+
+  const facts: string[] = [];
+  const fastest = s.players.find((p) => p.id === reveal.round?.fastest);
+  if (fastest) facts.push(`⚡ Fastest: ${fastest.id === s.you.id ? 'you' : fastest.nickname}`);
+  const streak = reveal.round?.streaks[s.you.id] ?? 0;
+  if (streak >= 2) facts.push(`🔥 You have ${streak} right in a row`);
+  $('r-round').textContent = facts.join(' · ');
+  $('r-round').hidden = facts.length === 0;
   renderStandings($('r-standings'), s, true);
 }
 
@@ -377,6 +460,84 @@ function renderFinal(s: StateMessage): void {
   renderStandings($('final-standings'), s, false);
   $('again-btn').hidden = !s.you.isHost;
   $('final-wait').hidden = s.you.isHost;
+  renderPodium(s);
+  renderAwards(s);
+  renderStats($('final-stats'), s);
+}
+
+function renderPodium(s: StateMessage): void {
+  const top = s.players.slice(0, 3).filter((p) => p.score > 0);
+  $('podium').hidden = top.length < 2;
+  $('podium').replaceChildren(...top.map((p, i) => {
+    const step = el('div', `step place-${i + 1}`);
+    step.append(avatar(p.nickname), el('span', 'podium-name', p.nickname),
+      el('span', 'block', ['🥇', '🥈', '🥉'][i]));
+    return step;
+  }));
+}
+
+const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
+const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
+// The wording of the awards (group-stats D3): teasing is fine, making fun of someone is not.
+const AWARDS: Record<AwardKind, { icon: string; title: string; why: (value: number) => string }> = {
+  lightning: { icon: '⚡', title: 'Lightning Fingers', why: (v) => `right in ${seconds(v)} on average` },
+  onFire: { icon: '🔥', title: 'On Fire', why: (v) => `${v} right answers in a row` },
+  buzzer: { icon: '⏰', title: 'Buzzer Beater', why: (v) => `right with ${seconds(v)} to spare` },
+  loneGenius: {
+    icon: '🧠', title: 'Lone Genius',
+    why: (v) => (v === 1 ? 'knew something nobody else did' : `knew ${v} things nobody else did`),
+  },
+  comeback: { icon: '🚀', title: 'Comeback Kid', why: (v) => `climbed ${plural(v, 'place')}` },
+  deepThinker: { icon: '🦉', title: 'Deep Thinker', why: (v) => `takes ${seconds(v)}, and gets there` },
+  boldGuesser: { icon: '🎲', title: 'Bold Guesser', why: (v) => `needed only ${seconds(v)} to pick a creative answer` },
+  greatMinds: { icon: '🤝', title: 'Great Minds', why: (v) => `picked the same answer ${v} times` },
+  goodSport: { icon: '🎉', title: 'Life of the Party', why: () => "it wouldn't be a game without you" },
+};
+
+function renderAwards(s: StateMessage): void {
+  // A newer server may know awards this page doesn't.
+  const awards = (s.awards ?? []).filter((a: Award) => Object.hasOwn(AWARDS, a.kind));
+  $('awards-box').hidden = awards.length === 0;
+  $('awards').replaceChildren(...awards.map((award) => {
+    const { icon, title, why } = AWARDS[award.kind];
+    const names = award.playerIds.map((id) => s.players.find((p) => p.id === id)?.nickname ?? 'someone');
+    const item = el('li', award.playerIds.includes(s.you.id) ? 'mine' : '');
+    const symbol = el('span', 'icon', icon);
+    symbol.setAttribute('aria-hidden', 'true');
+    const body = el('div');
+    body.append(el('strong', '', title), el('div', 'winner', names.join(' & ')), el('div', 'why', why(award.value)));
+    item.append(symbol, body);
+    return item;
+  }));
+}
+
+// The group's all-time stats, in the lobby and on the final screen.
+function renderStats(box: HTMLElement, s: StateMessage): void {
+  const { stats } = s;
+  box.hidden = !stats;
+  if (!stats) return;
+  const list = el('ul', 'stats');
+  list.append(...stats.players.map((p) => {
+    const item = el('li');
+    const head = el('div', 'player');
+    head.append(avatar(p.nickname), el('span', 'name', p.nickname), el('span', 'tag', plural(p.wins, 'win')),
+      el('span', 'tag', plural(p.games, 'game')));
+    const facts = el('ul', 'facts');
+    facts.append(...statFacts(p).map((fact) => el('li', '', fact)));
+    item.append(head, facts);
+    return item;
+  }));
+  box.replaceChildren(el('h3', '', `All-time stats of ${s.code}: ${plural(stats.games, 'game')}`), list);
+  if (!stats.saved) box.append(el('p', 'hint', 'These stats may be lost when the room closes.'));
+}
+
+function statFacts(p: PlayerStats): string[] {
+  const facts = [`🎯 ${p.accuracy}% right`, `🏆 Best game: ${p.bestAverage} points per question`];
+  if (p.bestStreak >= 2) facts.push(`🔥 Best streak: ${p.bestStreak}`);
+  if (p.favourite) facts.push(`💛 Knows best: ${p.favourite}`);
+  if (p.rival) facts.push(`⚔️ Closest rival: ${p.rival.nickname} (${p.rival.ahead}–${p.rival.behind})`);
+  return facts;
 }
 
 // Lobby and question screens: one line per player.
@@ -397,6 +558,12 @@ function renderStandings(tbody: HTMLElement, s: StateMessage, withRound: boolean
     const row = el('tr', p.id === s.you.id ? 'me' : '');
     const who = el('div', 'player');
     who.append(...playerLabel(p, s));
+    if (withRound && s.reveal?.round) {
+      const streak = s.reveal.round.streaks[p.id] ?? 0;
+      const move = s.reveal.round.moves[p.id] ?? 0;
+      if (streak >= 3) who.append(el('span', 'tag', `🔥 ${streak}`));
+      if (move !== 0) who.append(el('span', `tag ${move > 0 ? 'done' : ''}`, `${move > 0 ? '▲' : '▼'} ${Math.abs(move)}`));
+    }
     const nameCell = el('td');
     nameCell.append(who);
     row.append(el('td', 'num', String(i + 1)), nameCell);
@@ -410,11 +577,20 @@ function renderStandings(tbody: HTMLElement, s: StateMessage, withRound: boolean
   }));
 }
 
-// Connection dot, nickname, and tags for "you", "host" and "disconnected".
+// The first letter of a name on a colour that is always the same for that name.
+function avatar(nickname: string): HTMLElement {
+  let hash = 0x811c9dc5; // FNV-1a; the top bits are the best mixed
+  for (const char of nickname.toLowerCase()) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193);
+  const node = el('span', `avatar colour-${hash >>> 29}`, [...nickname][0]?.toUpperCase());
+  node.setAttribute('aria-hidden', 'true');
+  return node;
+}
+
+// Avatar, connection dot, nickname, and tags for "you", "host" and "disconnected".
 function playerLabel(p: PlayerView, s: StateMessage): HTMLElement[] {
   const dot = el('span', p.connected ? 'dot' : 'dot off');
   dot.setAttribute('aria-hidden', 'true');
-  const nodes: HTMLElement[] = [dot, el('span', 'name', p.nickname)];
+  const nodes: HTMLElement[] = [avatar(p.nickname), dot, el('span', 'name', p.nickname)];
   if (p.id === s.you.id) nodes.push(el('span', 'tag', 'you'));
   if (p.isHost) nodes.push(el('span', 'tag', 'host'));
   if (!p.connected) nodes.push(el('span', 'tag', 'disconnected'));
@@ -446,6 +622,10 @@ function tick(): void {
   const msLeft = Math.max(0, state.deadline - (Date.now() + clockOffset));
   const text = String(Math.ceil(msLeft / 1000));
   for (const span of document.querySelectorAll('.seconds')) span.textContent = text;
+  if (state.questionMs) {
+    $('q-timebar').style.width = `${Math.min(100, (100 * msLeft) / state.questionMs)}%`;
+    $('q-timebar').classList.toggle('low', msLeft <= 5000);
+  }
 }
 
 function setNotice(text: string | null, offerReload = false): void {
@@ -481,6 +661,7 @@ function clearError(): void {
 
 const tokenKey = (code: string) => `trivia:token:${code}`;
 const NICKNAME_KEY = 'trivia:nickname';
+const ROOM_KEY = 'trivia:room'; // the last room joined, offered on the home form (group-stats D5)
 
 function readStored(key: string): string | null {
   try {
@@ -510,7 +691,8 @@ function removeStored(key: string): void {
 // ---- Start -------------------------------------------------------------------
 
 $<HTMLFormElement>('home-form').addEventListener('submit', onHomeSubmit);
-$('code').addEventListener('input', updateEnterLabel);
+$('code').addEventListener('input', renderHome);
+$('recent-btn').addEventListener('click', useRecentRoom);
 optionButtons.forEach((button, i) => button.addEventListener('click', () => answer(i)));
 $('start-btn').addEventListener('click', () => sendAction({
   type: 'start',
