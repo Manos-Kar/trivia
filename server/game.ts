@@ -2,7 +2,7 @@
 // the current time. No sockets, no timers: net.ts reacts to `room.version`
 // changes by broadcasting, and to nextWake(room) by scheduling one timer.
 
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { QUESTION_COUNT_CHOICES, QUESTION_SECONDS_CHOICES } from './config.js';
 import type { Config } from './config.js';
 import type { DrawnQuestion } from './questions.js';
@@ -37,6 +37,12 @@ export interface Answer {
 
 export interface Room {
   code: string;
+  /** The group's secret: history is stored under it, and the share link carries it (group-stats D5). */
+  groupKey: string;
+  /** False while the key is one the server made up and no game has finished: a joiner's key may replace it. */
+  keyKept: boolean;
+  /** Goes up when the group deletes its history, so reads and saves started before don't bring it back (D8). */
+  historyEpoch: number;
   version: number;
   phase: Phase;
   /** Insertion order = join order. */
@@ -98,6 +104,8 @@ export interface Entered {
   player: Player;
   /** The room was opened by this call. */
   opened?: true;
+  /** The room took the joiner's group key, so its history must be read again (group-stats D5). */
+  keyAdopted?: true;
 }
 
 export function isFailure(result: object): result is Failure {
@@ -159,13 +167,26 @@ export function normalizeCode(code: string): string | null {
   return new RegExp(`^[A-Z]{${CODE_LENGTH}}$`).test(upper) ? upper : null;
 }
 
+// A group key: 128 random bits in base64url (group-stats D5).
+const GROUP_KEY = /^[A-Za-z0-9_-]{22}$/;
+
+/** The key if it is well-formed, else null. Anything else, including a missing key, counts as no key. */
+export function normalizeGroupKey(key: unknown): string | null {
+  return typeof key === 'string' && GROUP_KEY.test(key) ? key : null;
+}
+
+export function newGroupKey(): string {
+  return randomBytes(16).toString('base64url');
+}
+
 export function createRoom(lobby: Lobby, nickname: string, now: number): Entered | Failure {
-  return openRoom(lobby, null, nickname, now);
+  return openRoom(lobby, null, nickname, now, null);
 }
 
 // Shared by createRoom (a new random code) and joinRoom (reopening a code whose room is gone):
 // checks the nickname and the room limit, then opens the room with the visitor as host.
-function openRoom(lobby: Lobby, code: string | null, nickname: string, now: number): Entered | Failure {
+// The room keeps the visitor's group key, or gets a new one (group-stats D5).
+function openRoom(lobby: Lobby, code: string | null, nickname: string, now: number, key: string | null): Entered | Failure {
   const name = normalizeNickname(nickname);
   if (!name) return fail('nickname_invalid', `Please enter a nickname of 1–${NICKNAME_MAX} characters.`);
   if (lobby.rooms.size >= lobby.config.MAX_ROOMS) {
@@ -173,6 +194,9 @@ function openRoom(lobby: Lobby, code: string | null, nickname: string, now: numb
   }
   const room: Room = {
     code: code ?? newCode(lobby),
+    groupKey: key ?? newGroupKey(),
+    keyKept: key !== null || code === null, // a new room's key travels in its link from the start
+    historyEpoch: 0,
     version: 0,
     phase: 'lobby',
     players: new Map(),
@@ -206,11 +230,14 @@ export function findRoom(lobby: Lobby, code: string): Room | null {
 
 // Joins the room with this code. If no room has it, a valid code opens a fresh room with the
 // visitor as host, so a shared code or link keeps working after its room was deleted or lost.
-export function joinRoom(lobby: Lobby, code: string, nickname: string, now: number): Entered | Failure {
+export function joinRoom(
+  lobby: Lobby, code: string, nickname: string, now: number, key?: unknown,
+): Entered | Failure {
+  const groupKey = normalizeGroupKey(key);
   const room = findRoom(lobby, code);
   if (!room) {
     const valid = normalizeCode(code);
-    if (valid) return openRoom(lobby, valid, nickname, now);
+    if (valid) return openRoom(lobby, valid, nickname, now, groupKey);
     const shown = String(code).trim().toUpperCase();
     return fail('room_not_found',
       `${shown ? `Room ${shown} does not exist.` : 'Enter a room code.'} Room codes are 4 letters.`);
@@ -225,14 +252,25 @@ export function joinRoom(lobby: Lobby, code: string, nickname: string, now: numb
     // The visitor becomes that player. A new token makes it final: the old one stops working.
     namesake.token = randomUUID();
     bringBack(lobby, room, namesake, now);
-    return { room, player: namesake };
+    return { room, player: namesake, ...adoptKey(room, groupKey) };
   }
   if (room.players.size >= lobby.config.MAX_PLAYERS) {
     return fail('room_full', `Room ${room.code} is full (${lobby.config.MAX_PLAYERS} players).`);
   }
   const player = addPlayer(room, name, now);
   playerConnected(lobby, room, now);
-  return { room, player };
+  return { room, player, ...adoptKey(room, groupKey) };
+}
+
+// Someone without the link may open the code first. Until the room has a key worth keeping, the
+// first joiner who brings the group's key gives it to the room, so the group isn't split (D5).
+function adoptKey(room: Room, key: string | null): { keyAdopted?: true } {
+  if (key === null || room.keyKept || key === room.groupKey) return {};
+  room.groupKey = key;
+  room.keyKept = true;
+  room.historyEpoch++;
+  room.version++;
+  return { keyAdopted: true };
 }
 
 export function rejoinRoom(lobby: Lobby, code: string, token: string, now: number): Entered | Failure {
@@ -425,6 +463,7 @@ function endReveal(lobby: Lobby, room: Room, now: number): void {
   room.awards = gameAwards(room.log, room.questionMs);
   const results = gameResults(room.log, room.players, randomUUID(), now);
   room.unsaved.push(...results);
+  if (results.length > 0) room.keyKept = true; // the key now has results of its own
   addHistory(room, results);
   room.version++;
 }
@@ -434,6 +473,24 @@ export function addHistory(room: Room, results: readonly GameResult[]): void {
   if (results.length === 0) return;
   room.history = mergeResults(room.history, results);
   room.stats = groupStats(room.history);
+  room.version++;
+}
+
+/** Checks that this player may delete the group's history now (group-stats D8). */
+export function canDeleteHistory(room: Room, playerId: string): object | Failure {
+  if (playerId !== room.hostId) return fail('not_host', "Only the host can delete the group's stats.");
+  if (room.phase !== 'lobby' && room.phase !== 'final') {
+    return fail('wrong_phase', "The group's stats can be deleted between games.");
+  }
+  return {};
+}
+
+/** Forgets the group's history in the room, after the store has deleted it (group-stats D8). */
+export function clearHistory(room: Room): void {
+  room.history = [];
+  room.unsaved = [];
+  room.stats = null;
+  room.historyEpoch++;
   room.version++;
 }
 
@@ -509,6 +566,7 @@ export function snapshot(lobby: Lobby, room: Room, playerId: string, now: number
     version: room.version,
     serverNow: now,
     code: room.code,
+    groupKey: room.groupKey,
     phase: room.phase,
     questionIndex: inQuestion ? room.questionIndex : null,
     questionCount: room.questions.length || lobby.config.QUESTIONS_PER_GAME,

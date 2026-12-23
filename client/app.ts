@@ -135,11 +135,21 @@ function request(msg: RoomRequest, fallback: JoinMessage | null = null): void {
 }
 
 // Sends the create or join the player chose. For a room this device holds a token for, it rejoins
-// with the token first, so the player isn't refused because of their own nickname (D5).
+// with the token first, so the player isn't refused because of their own nickname (D5). Only when
+// the chosen nickname is the one that token belongs to: another name joins as that name.
 function enterRoom(msg: CreateMessage | JoinMessage): void {
   const token = msg.type === 'join' ? readStored(tokenKey(msg.code)) : null;
-  if (msg.type === 'join' && token) request({ type: 'rejoin', code: msg.code, token }, msg);
-  else request(msg);
+  if (msg.type === 'join' && token && sameNickname(readStored(nicknameKey(msg.code)), msg.nickname)) {
+    request({ type: 'rejoin', code: msg.code, token }, msg);
+  } else {
+    request(msg);
+  }
+}
+
+// The server compares nicknames trimmed and case-insensitively. A token saved before the nickname
+// was saved with it matches no name.
+function sameNickname(stored: string | null, chosen: string): boolean {
+  return stored !== null && stored.toLowerCase() === chosen.trim().toLowerCase();
 }
 
 // Sends start, playAgain or answer. Returns whether it was sent.
@@ -181,8 +191,11 @@ function onJoined(msg: JoinedMessage): void {
   writeStored(ROOM_KEY, msg.code);
   // The server accepted this nickname, so offer it next time (returning-players D6). A rejoin
   // doesn't change the nickname, and a refused one never gets here.
-  if (awaiting && awaiting.type !== 'rejoin') writeStored(NICKNAME_KEY, awaiting.nickname.trim());
-  history.replaceState(null, '', `${location.pathname}?room=${encodeURIComponent(msg.code)}`);
+  if (awaiting && awaiting.type !== 'rejoin') {
+    writeStored(NICKNAME_KEY, awaiting.nickname.trim());
+    writeStored(nicknameKey(msg.code), awaiting.nickname.trim()); // whose token this is
+  }
+  history.replaceState(null, '', roomPath(msg.code));
   awaiting = null;
   rejoinFallback = null;
   queued = null;
@@ -195,6 +208,11 @@ function onState(msg: StateMessage): void {
   if (msg.version <= shownVersion) return; // older than what is on screen
   shownVersion = msg.version;
   clockOffset = msg.serverNow - Date.now();
+  // The group's key comes with every state, and may change once if the room takes a joiner's (D5).
+  if (msg.groupKey && readStored(groupKeyKey(msg.code)) !== msg.groupKey) {
+    writeStored(groupKeyKey(msg.code), msg.groupKey);
+    history.replaceState(null, '', roomPath(msg.code, msg.groupKey));
+  }
   if (sentAnswer && sentAnswer.questionIndex !== msg.questionIndex) sentAnswer = null;
   state = msg;
   render(state);
@@ -263,7 +281,10 @@ function enterFromForm(): void {
   const nickname = $<HTMLInputElement>('nickname').value;
   const code = $<HTMLInputElement>('code').value.trim().toUpperCase();
   // An empty code creates a room with a random code; any code joins or reopens that room (D2).
-  const msg: CreateMessage | JoinMessage = code ? { type: 'join', code, nickname } : { type: 'create', nickname };
+  const key = code ? readStored(groupKeyKey(code)) : null;
+  const msg: CreateMessage | JoinMessage = code
+    ? { type: 'join', code, nickname, ...(key && { key }) }
+    : { type: 'create', nickname };
   if (isOpen()) {
     enterRoom(msg);
   } else {
@@ -356,14 +377,18 @@ function renderHome(): void {
   renderPicker(code);
 }
 
-// The names of players who were in this group before; asks the server once per code (group-stats D5).
+// The names of players who were in this group before; asks the server once per code. Only the
+// group's key, from its link, opens them (group-stats D5).
 function renderPicker(code: string): void {
-  if (/^[A-Z]{4}$/.test(code) && code !== lookedUp && isOpen() && awaiting === null) {
+  const valid = /^[A-Z]{4}$/.test(code);
+  const key = valid ? readStored(groupKeyKey(code)) : null;
+  if (key && code !== lookedUp && isOpen() && awaiting === null) {
     lookedUp = code;
     lookupPending = true;
-    send({ type: 'lookup', code });
+    send({ type: 'lookup', code, key });
   }
-  const players = group?.code === code ? group.players : [];
+  $('picker-hint').hidden = !valid || key !== null;
+  const players = key && group?.code === code ? group.players : [];
   $('picker').hidden = players.length === 0;
   $('picker-names').replaceChildren(...players.map((p) => {
     const button = el('button', 'pick');
@@ -378,7 +403,7 @@ function renderPicker(code: string): void {
 
 function renderLobby(s: StateMessage): void {
   $('lobby-code').textContent = s.code;
-  $<HTMLInputElement>('share-link').value = location.origin + location.pathname + '?room=' + s.code;
+  $<HTMLInputElement>('share-link').value = location.origin + roomPath(s.code, s.groupKey);
   renderPlayers($('lobby-players'), s, false);
   $('game-settings').hidden = !s.you.isHost;
   $('start-btn').hidden = !s.you.isHost;
@@ -530,6 +555,18 @@ function renderStats(box: HTMLElement, s: StateMessage): void {
   }));
   box.replaceChildren(el('h3', '', `All-time stats of ${s.code}: ${plural(stats.games, 'game')}`), list);
   if (!stats.saved) box.append(el('p', 'hint', 'These stats may be lost when the room closes.'));
+  if (s.you.isHost) {
+    // Results are kept until the group deletes them (group-stats D8).
+    const remove = el('button', 'link danger', "Delete this group's stats");
+    remove.type = 'button';
+    remove.addEventListener('click', deleteHistory);
+    box.append(remove);
+  }
+}
+
+function deleteHistory(): void {
+  const question = "Delete all stats and names of this group, for everyone? This can't be undone.";
+  if (window.confirm(question)) sendAction({ type: 'deleteHistory' });
 }
 
 function statFacts(p: PlayerStats): string[] {
@@ -655,11 +692,20 @@ function clearError(): void {
   }
 }
 
+// The page's address for a room. The group's key rides along, so the link opens the group's names
+// and stats (group-stats D5).
+function roomPath(code: string, key = readStored(groupKeyKey(code))): string {
+  const query = `?room=${encodeURIComponent(code)}`;
+  return location.pathname + (key ? `${query}&key=${encodeURIComponent(key)}` : query);
+}
+
 // ---- Storage: player tokens (design D17) and the last nickname (returning-players D6) ----
 // localStorage can be blocked by browser settings; the game still works then,
 // only a refresh cannot rejoin and the nickname isn't filled in.
 
 const tokenKey = (code: string) => `trivia:token:${code}`;
+const nicknameKey = (code: string) => `trivia:name:${code}`; // the nickname the token belongs to
+const groupKeyKey = (code: string) => `trivia:group:${code}`; // the group key from the room's link (group-stats D5)
 const NICKNAME_KEY = 'trivia:nickname';
 const ROOM_KEY = 'trivia:room'; // the last room joined, offered on the home form (group-stats D5)
 
@@ -704,6 +750,9 @@ $('copy-btn').addEventListener('click', () => void copyLink());
 $('reload-btn').addEventListener('click', () => location.reload());
 
 $<HTMLInputElement>('code').value = roomCode;
+// A link's group key is kept for its room code, for the name list and for reopening the room (D5).
+const linkKey = new URLSearchParams(location.search).get('key');
+if (roomCode && linkKey) writeStored(groupKeyKey(roomCode), linkKey);
 // Offer the last accepted nickname, unless the browser has already filled the field (D6).
 const nicknameInput = $<HTMLInputElement>('nickname');
 if (!nicknameInput.value) nicknameInput.value = readStored(NICKNAME_KEY) ?? '';

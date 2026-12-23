@@ -14,7 +14,14 @@
 - [x] 2.3 Browser test: awards and stats after a game, and picking a name on a new device after a server restart.
 - [x] 2.4 README.
 
-## 3. Ship
+## 3. Review follow-up
 
-- [ ] 3.1 The owner agrees to storing stats, creates the Turso database and sets both variables in Render.
-- [ ] 3.2 Merge when nobody is playing. Then play a game on the live page, restart the server, and check that names and stats are still there.
+- [x] 3.1 A tapped name joins as that name, even where the device holds another player's token.
+- [x] 3.2 Store history under a group key carried in the link; `lookup` and loading need it (D5).
+- [x] 3.3 The host can delete the group's results (D8).
+- [x] 3.4 Spec, design, README and tests.
+
+## 4. Ship
+
+- [ ] 4.1 The owner agrees to storing stats, creates the Turso database and sets both variables in Render.
+- [ ] 4.2 Merge when nobody is playing. Then play a game on the live page, restart the server, and check that names and stats are still there.

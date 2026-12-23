@@ -19,7 +19,8 @@ export type ErrorCode =
   | 'already_in_room'
   | 'not_host'
   | 'wrong_phase'
-  | 'answer_rejected';
+  | 'answer_rejected'
+  | 'delete_failed';
 
 /** Index of an answer option, 0–3. */
 export type OptionIndex = number;
@@ -35,6 +36,8 @@ export interface JoinMessage {
   type: 'join';
   code: string;
   nickname: string;
+  /** The group key this device knows for the code (group-stats D5). Used when the join opens the room. */
+  key?: string;
 }
 
 export interface RejoinMessage {
@@ -65,6 +68,13 @@ export interface PlayAgainMessage {
 export interface LookupMessage {
   type: 'lookup';
   code: string;
+  /** The group key from the group's link (group-stats D5). Without the right key the answer is empty. */
+  key: string;
+}
+
+/** Deletes the group's stored results. Host only, in `lobby` and `final` (group-stats D8). */
+export interface DeleteHistoryMessage {
+  type: 'deleteHistory';
 }
 
 export type ClientMessage =
@@ -74,7 +84,8 @@ export type ClientMessage =
   | StartMessage
   | AnswerMessage
   | PlayAgainMessage
-  | LookupMessage;
+  | LookupMessage
+  | DeleteHistoryMessage;
 
 // ---------- server → client ----------
 
@@ -169,6 +180,8 @@ export interface StateMessage {
   /** Server time in epoch ms when the snapshot was built. */
   serverNow: number;
   code: string;
+  /** The group's key: the share link carries it, and history is stored under it (group-stats D5). */
+  groupKey: string;
   phase: Phase;
   /** 0-based; null in `lobby` and `final`. */
   questionIndex: number | null;

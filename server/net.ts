@@ -27,7 +27,8 @@ const MESSAGE_FIELDS: Record<ClientMessage['type'], Record<string, FieldKind>> =
   start: {},
   answer: { questionIndex: 'integer', option: 'integer' },
   playAgain: {},
-  lookup: { code: 'string' },
+  lookup: { code: 'string', key: 'string' },
+  deleteHistory: {},
 };
 
 const FIELD_CHECKS: Record<FieldKind, (value: unknown) => boolean> = {
@@ -165,7 +166,7 @@ export function createGameServer({
     const { msg } = parsed;
     const t = now();
 
-    if (msg.type === 'lookup') return void lookup(conn, msg.code, t);
+    if (msg.type === 'lookup') return void lookup(conn, msg.code, msg.key, t);
     if (msg.type === 'create' || msg.type === 'join' || msg.type === 'rejoin') return enter(conn, msg, t);
 
     const { room, playerId } = conn;
@@ -179,6 +180,7 @@ export function createGameServer({
       });
     }
     else if (msg.type === 'answer') result = game.submitAnswer(lobby, room, playerId, msg.questionIndex, msg.option, t);
+    else if (msg.type === 'deleteHistory') return void deleteHistory(conn, room, playerId);
     else result = game.playAgain(lobby, room, playerId, t);
     if (game.isFailure(result)) sendError(conn, result.error);
     afterChange(room, before);
@@ -194,13 +196,13 @@ export function createGameServer({
       msg.type === 'create'
         ? game.createRoom(lobby, msg.nickname, t)
         : msg.type === 'join'
-          ? game.joinRoom(lobby, msg.code, msg.nickname, t)
+          ? game.joinRoom(lobby, msg.code, msg.nickname, t, msg.key)
           : game.rejoinRoom(lobby, msg.code, msg.token, t);
     if (game.isFailure(result)) return sendError(conn, result.error);
 
     const { room, player } = result;
     if (msg.type === 'create') log.info(`Room ${room.code} created (${lobby.rooms.size} rooms)`);
-    if (result.opened) void loadHistory(room);
+    if (result.opened || result.keyAdopted) void loadHistory(room);
     const key = keyOf(room, player.id);
     const previous = connections.get(key);
     if (previous) {
@@ -232,38 +234,48 @@ export function createGameServer({
 
   // ---------- stats (group-stats D5–D7): the game never waits for the store ----------
 
-  /** Answers who has played in this group before. Problems give an empty list: names can still be typed. */
-  async function lookup(conn: Connection, input: string, t: number): Promise<void> {
+  /**
+   * Answers who has played in this group before. Only the group's key opens its history, and only
+   * a room with that key tells who is in it (group-stats D5). A wrong key, and any problem, give an
+   * empty list: names can still be typed.
+   */
+  async function lookup(conn: Connection, input: string, rawKey: string, t: number): Promise<void> {
     const code = game.normalizeCode(input);
     if (!code) return sendError(conn, { code: 'bad_message', message: 'Room codes are 4 letters.' });
+    const key = game.normalizeGroupKey(rawKey);
     let history: GameResult[] = [];
     const room = lobby.rooms.get(code);
-    if (room && historyLoaded.has(room)) {
+    if (key === null) {
+      // nothing to read
+    } else if (room && room.groupKey === key && historyLoaded.has(room)) {
       history = room.history;
     } else if (++conn.lookups <= config.MAX_LOOKUPS) {
       try {
-        history = await store.load(code);
+        history = await store.load(key);
       } catch (err) {
-        log.warn(`Cannot read the stats of ${code}: ${(err as Error).message}`);
+        log.warn(`Cannot read the stats of a group in ${code}: ${(err as Error).message}`);
       }
     }
     const current = lobby.rooms.get(code); // it may have opened or closed meanwhile
-    const inRoom = (nickname: string) => current !== undefined && !game.isNicknameFree(lobby, current, nickname, t);
+    const sameGroup = current !== undefined && key !== null && current.groupKey === key;
+    const inRoom = (nickname: string) => sameGroup && !game.isNicknameFree(lobby, current, nickname, t);
     send(conn.ws, { type: 'group', code, players: groupMembers(history, inRoom) });
   }
 
   /** Reads the group's earlier results into a room. */
   async function loadHistory(room: Room): Promise<void> {
+    const epoch = room.historyEpoch;
     let results: GameResult[] = [];
     let problem = false;
     try {
-      results = await store.load(room.code);
-      historyLoaded.add(room);
+      results = await store.load(room.groupKey);
     } catch (err) {
       problem = true;
       log.warn(`Cannot read the stats of ${room.code}: ${(err as Error).message}`);
     }
-    if (closing || lobby.rooms.get(room.code) !== room) return;
+    // The room took another key, or deleted its history, while this read was on its way (D5, D8).
+    if (closing || lobby.rooms.get(room.code) !== room || room.historyEpoch !== epoch) return;
+    if (!problem) historyLoaded.add(room);
     const before = room.version;
     setSaved(room, store.durable && !problem);
     game.addHistory(room, results);
@@ -281,10 +293,11 @@ export function createGameServer({
   function saveResults(room: Room): void {
     if (room.unsaved.length === 0 || saving.has(room)) return;
     const results = room.unsaved;
+    const { groupKey, historyEpoch } = room;
     room.unsaved = [];
     const attempt = async (retriesLeft: number): Promise<void> => {
       try {
-        await store.save(room.code, results);
+        await store.save(groupKey, results);
       } catch (err) {
         log.warn(`Cannot save the stats of ${room.code}: ${(err as Error).message}`);
         if (retriesLeft === 0 || closing) throw err;
@@ -294,7 +307,8 @@ export function createGameServer({
     };
     const done = attempt(2).then(() => true, () => false).then((ok) => {
       saving.delete(room);
-      if (!ok) room.unsaved.unshift(...results);
+      // Results the group deleted meanwhile aren't tried again (D8).
+      if (!ok && room.historyEpoch === historyEpoch) room.unsaved.unshift(...results);
       if (closing || lobby.rooms.get(room.code) !== room) return;
       const before = room.version;
       setSaved(room, store.durable && ok && historyLoaded.has(room));
@@ -303,6 +317,31 @@ export function createGameServer({
       if (ok && !historyLoaded.has(room)) void loadHistory(room);
     });
     saving.set(room, done);
+  }
+
+  /**
+   * Deletes the group's stored results, then clears them in the room (group-stats D8). A save on its
+   * way finishes first, so it can't bring them back. If the store fails, nothing changes and the host
+   * is told.
+   */
+  async function deleteHistory(conn: Connection, room: Room, playerId: string): Promise<void> {
+    const allowed = game.canDeleteHistory(room, playerId);
+    if (game.isFailure(allowed)) return sendError(conn, allowed.error);
+    const { groupKey } = room;
+    try {
+      await saving.get(room);
+      await store.remove(groupKey);
+    } catch (err) {
+      log.warn(`Cannot delete the stats of ${room.code}: ${(err as Error).message}`);
+      return sendError(conn, { code: 'delete_failed', message: "The stats couldn't be deleted. Please try again." });
+    }
+    if (closing || lobby.rooms.get(room.code) !== room || room.groupKey !== groupKey) return;
+    log.info(`Stats of room ${room.code} deleted`);
+    const before = room.version;
+    game.clearHistory(room);
+    historyLoaded.add(room); // empty is the true history now
+    setSaved(room, store.durable);
+    afterChange(room, before);
   }
 
   // ---------- state fan-out and timers ----------

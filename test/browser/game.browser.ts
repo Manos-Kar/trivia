@@ -357,6 +357,7 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
   let bob!: Page;
   let aliceTab2!: Page;
   let code = '';
+  let link = ''; // the share link, with the group key (group-stats D5)
 
   await step('cold start: wake-up notice, then a queued create goes through', async () => {
     alice = await open('alice');
@@ -371,8 +372,9 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
     await alice.waitFor(shown('screen-lobby'), 'lobby after the server starts', 25_000);
     code = await alice.text('lobby-code');
     assert.match(code, /^[A-HJ-NP-Z]{4}$/);
-    assert.equal(await alice.evaluate('location.search'), `?room=${code}`);
-    assert.equal(await alice.evaluate(`document.getElementById('share-link').value`), `${site.url}/?room=${code}`);
+    link = await alice.evaluate<string>(`document.getElementById('share-link').value`);
+    assert.match(link, new RegExp(`^${site.url}/\\?room=${code}&key=[A-Za-z0-9_-]{22}$`), 'the link carries the group key');
+    assert.equal(await alice.evaluate('location.href'), link);
     assert.equal(await alice.visible('notice'), false, 'wake-up notice cleared');
   });
 
@@ -513,17 +515,23 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
     assert.equal(await bob.visible('error'), false, 'shown as information, not as an error');
     assert.equal(await bob.text('enter-btn'), `Join room ${code}`);
     assert.equal(await bob.evaluate(`document.getElementById('code').value`), code, 'code kept in the form');
-    assert.equal(await bob.evaluate('location.search'), `?room=${code}`, 'link kept in the URL');
+    assert.equal(await bob.evaluate('location.href'), link, 'link kept in the URL');
     await bob.type('nickname', 'Bob');
     await bob.click('enter-btn');
     await bob.waitFor(shown('screen-lobby'), 'Bob reopens the room');
     assert.equal(await bob.text('lobby-code'), code);
     assert.equal(await bob.visible('start-btn'), true, 'Bob is host of the reopened room');
+    assert.equal(await bob.evaluate(`document.getElementById('share-link').value`), link, 'the same group key');
   });
 
   await step('next time: a new device picks a known name from the list', async () => {
+    const stranger = await open('stranger'); // has the code but not the link
+    await stranger.goto(`${site.url}/?room=${code}`);
+    await stranger.waitFor(shown('picker-hint'), 'the hint to use the link');
+    assert.equal(await stranger.visible('picker'), false, 'the code alone shows no names');
+
     const phone = await open('phone');
-    await phone.goto(`${site.url}/?room=${code}`);
+    await phone.goto(link);
     await phone.waitFor(shown('picker'), 'the names of this group');
     const names = await phone.evaluate<[string, boolean][]>(
       `[...document.querySelectorAll('.pick')].map((b) => [b.querySelector('.name').innerText, b.disabled])`);
@@ -541,6 +549,38 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
     await later.click('recent-btn');
     await later.waitFor(shown('picker'), 'names after choosing the last room');
     assert.equal(await later.text('enter-btn'), `Join room ${code}`);
+    for (const page of [phone, later]) {
+      await page.close();
+      pages.splice(pages.indexOf(page), 1);
+    }
+  });
+
+  await step("a second tab taps another player's name: it joins as that player, and the first tab plays on", async () => {
+    await sleep(PLAYER_AWAY_MS + 500); // Alice, on the closed phone, is away: her name is free again
+    const bobTab2 = await open('bob-tab2', bob.contextId); // holds Bob's token for this room
+    await bobTab2.goto(`${site.url}/`); // the plain address, as in the review: no automatic rejoin
+    await bobTab2.waitFor(shown('recent-btn'), 'the last room');
+    await bobTab2.click('recent-btn');
+    await bobTab2.waitFor(`[...document.querySelectorAll('.pick')].some((b) => b.innerText.includes('Alice') && !b.disabled)`,
+      'Alice can be picked');
+    await bobTab2.evaluate(`[...document.querySelectorAll('.pick')].find((b) => b.innerText.includes('Alice')).click()`);
+    await bobTab2.waitFor(shown('screen-lobby'), 'in the lobby');
+    assert.equal(await bobTab2.visible('start-btn'), false, 'Alice, not Bob the host');
+    await bob.waitFor(`/Alice/.test(document.getElementById('lobby-players').innerText)`, 'Bob sees Alice join');
+    assert.equal(await bob.visible('notice'), false, "Bob's first tab is not replaced");
+    assert.equal(await bob.evaluate(`document.querySelectorAll('#lobby-players li').length`), 2);
+  });
+
+  await step("the host deletes the group's stats", async () => {
+    assert.equal(await bob.visible('lobby-stats'), true);
+    await bob.evaluate(`window.confirm = () => true`);
+    await bob.evaluate(`document.querySelector('#lobby-stats button.danger').click()`);
+    await bob.waitFor(`document.getElementById('lobby-stats').hidden`, 'the stats are gone');
+    const fresh = await open('after-delete');
+    await fresh.goto(link);
+    await fresh.waitFor(shown('screen-home'), 'home');
+    await sleep(500); // time for the name list to arrive, if there were one
+    assert.equal(await fresh.visible('picker'), false, 'no names any more');
   });
 
   await step('a link to an unused code opens that room; the next visitor joins it', async () => {
@@ -568,7 +608,7 @@ test('two players play a game in headless Chrome', { timeout: 180_000 }, async (
   await step('no page errors and no unexpected requests', async () => {
     assert.deepEqual(pages.flatMap((page) => page.problems), []);
     // Only the page and the game WebSocket: a request for app.js or style.css means the page isn't one file.
-    const allowed = new RegExp(`^${site.url}/(\\?room=[A-Z]{4})?$|^ws://localhost:3000/ws$`);
+    const allowed = new RegExp(`^${site.url}/(\\?room=[A-Z]{4}(&key=[A-Za-z0-9_-]{22})?)?$|^ws://localhost:3000/ws$`);
     const unexpected = [...new Set(pages.flatMap((page) => page.requests))].filter((url) => !allowed.test(url));
     assert.deepEqual(unexpected, []);
   });

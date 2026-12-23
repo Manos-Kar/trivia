@@ -12,10 +12,12 @@ const REQUEST_TIMEOUT_MS = 5000;
 export interface StatsStore {
   /** False if a server restart loses the results. */
   readonly durable: boolean;
-  /** The group's latest results, oldest first. */
-  load(code: string): Promise<GameResult[]>;
+  /** The group's latest results, oldest first. Groups are named by their key (group-stats D5). */
+  load(group: string): Promise<GameResult[]>;
   /** Saves the results of one or more games. Saving the same results again changes nothing. */
-  save(code: string, results: readonly GameResult[]): Promise<void>;
+  save(group: string, results: readonly GameResult[]): Promise<void>;
+  /** Deletes every result of the group (group-stats D8). */
+  remove(group: string): Promise<void>;
 }
 
 const resultKey = (r: GameResult): string => `${r.gameId}:${nameKey(r.nickname)}`;
@@ -30,9 +32,12 @@ export function memoryStore(): StatsStore {
   const groups = new Map<string, GameResult[]>();
   return {
     durable: false,
-    load: async (code) => [...(groups.get(code) ?? [])],
-    save: async (code, results) => {
-      groups.set(code, mergeResults(groups.get(code) ?? [], results));
+    load: async (group) => [...(groups.get(group) ?? [])],
+    save: async (group, results) => {
+      groups.set(group, mergeResults(groups.get(group) ?? [], results));
+    },
+    remove: async (group) => {
+      groups.delete(group);
     },
   };
 }
@@ -42,13 +47,19 @@ export function fileStore(path: string): StatsStore {
   const groups = new Map<string, GameResult[]>(
     existsSync(path) ? Object.entries(JSON.parse(readFileSync(path, 'utf8')) as Record<string, GameResult[]>) : [],
   );
+  const write = (): void => {
+    writeFileSync(`${path}.tmp`, JSON.stringify(Object.fromEntries(groups), null, 1));
+    renameSync(`${path}.tmp`, path); // never leaves a half-written file
+  };
   return {
     durable: true,
-    load: async (code) => [...(groups.get(code) ?? [])],
-    save: async (code, results) => {
-      groups.set(code, mergeResults(groups.get(code) ?? [], results));
-      writeFileSync(`${path}.tmp`, JSON.stringify(Object.fromEntries(groups), null, 1));
-      renameSync(`${path}.tmp`, path); // never leaves a half-written file
+    load: async (group) => [...(groups.get(group) ?? [])],
+    save: async (group, results) => {
+      groups.set(group, mergeResults(groups.get(group) ?? [], results));
+      write();
+    },
+    remove: async (group) => {
+      if (groups.delete(group)) write();
     },
   };
 }
@@ -67,11 +78,12 @@ interface PipelineResult {
 }
 
 // The key starts with the group and time, so reading a group's latest results is one index scan.
+// `group_key` is the group's secret key, not the room code (group-stats D5).
 const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS results (
-  code TEXT NOT NULL, played_at INTEGER NOT NULL, game_id TEXT NOT NULL, name_key TEXT NOT NULL,
+  group_key TEXT NOT NULL, played_at INTEGER NOT NULL, game_id TEXT NOT NULL, name_key TEXT NOT NULL,
   nickname TEXT NOT NULL, place INTEGER NOT NULL, score INTEGER NOT NULL, questions INTEGER NOT NULL,
   answered INTEGER NOT NULL, correct INTEGER NOT NULL, best_streak INTEGER NOT NULL, categories TEXT NOT NULL,
-  PRIMARY KEY (code, played_at, game_id, name_key)
+  PRIMARY KEY (group_key, played_at, game_id, name_key)
 ) WITHOUT ROWID`;
 const COLUMNS = 'game_id, played_at, nickname, place, score, questions, answered, correct, best_streak, categories';
 
@@ -101,25 +113,28 @@ export function tursoStore(databaseUrl: string, token: string): StatsStore {
 
   return {
     durable: true,
-    async load(code) {
+    async load(group) {
       const rows = await run({
-        sql: `SELECT ${COLUMNS} FROM results WHERE code = ? ORDER BY played_at DESC LIMIT ${MAX_RESULTS}`,
-        args: [text(code)],
+        sql: `SELECT ${COLUMNS} FROM results WHERE group_key = ? ORDER BY played_at DESC LIMIT ${MAX_RESULTS}`,
+        args: [text(group)],
       });
       return rows.map(parseRow).reverse();
     },
-    async save(code, results) {
+    async save(group, results) {
       if (results.length === 0) return;
       // One INSERT, so a game is stored completely or not at all.
       const row = `(${Array(12).fill('?').join(', ')})`;
       await run({
-        sql: `INSERT OR IGNORE INTO results (code, name_key, ${COLUMNS}) VALUES ${results.map(() => row).join(', ')}`,
+        sql: `INSERT OR IGNORE INTO results (group_key, name_key, ${COLUMNS}) VALUES ${results.map(() => row).join(', ')}`,
         args: results.flatMap((r) => [
-          text(code), text(nameKey(r.nickname)), text(r.gameId), integer(r.playedAt), text(r.nickname),
+          text(group), text(nameKey(r.nickname)), text(r.gameId), integer(r.playedAt), text(r.nickname),
           integer(r.place), integer(r.score), integer(r.questions), integer(r.answered), integer(r.correct),
           integer(r.bestStreak), text(JSON.stringify(r.categories)),
         ]),
       });
+    },
+    async remove(group) {
+      await run({ sql: 'DELETE FROM results WHERE group_key = ?', args: [text(group)] });
     },
   };
 }
